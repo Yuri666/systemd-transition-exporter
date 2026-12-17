@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"github.com/Yuri666/systemd-transition-exporter/internal/config"
 	"github.com/Yuri666/systemd-transition-exporter/internal/delivery"
 	"github.com/Yuri666/systemd-transition-exporter/internal/dns"
+	"github.com/Yuri666/systemd-transition-exporter/internal/docker"
 	"github.com/Yuri666/systemd-transition-exporter/internal/engine"
 	"github.com/Yuri666/systemd-transition-exporter/internal/identity"
 	"github.com/Yuri666/systemd-transition-exporter/internal/metrics"
@@ -45,18 +47,42 @@ func main() {
 		}
 	}
 	units := cfg.Units()
+	systemdUnits := cfg.SystemdUnits()
+	dockerServices := cfg.DockerServices()
+	dockerTargets := make([]docker.Target, 0, len(dockerServices))
+	for _, svc := range dockerServices {
+		dockerTargets = append(dockerTargets, docker.Target{Service: svc.Name, Container: svc.Docker})
+	}
 	var sipProbes []sip.Probe
 	var dnsProbes []dns.Probe
 	var agwProbes []agw.Probe
 	var localIPs []net.IP
 	var startupStates map[string]model.AvailabilityState
-	for _, svc := range cfg.Services {
-		if svc.SIP != "" || svc.DNS != "" || svc.AGW != "" {
-			var e error
-			startupStates, e = systemd.CurrentStates(context.Background(), units)
+	readStartupStates := func(ctx context.Context) map[string]model.AvailabilityState {
+		states := make(map[string]model.AvailabilityState, len(units))
+		if len(systemdUnits) > 0 {
+			s, e := systemd.CurrentStates(ctx, systemdUnits)
 			if e != nil {
 				log.Printf("read current unit states: %v", e)
 			}
+			for k, v := range s {
+				states[k] = v
+			}
+		}
+		if len(dockerTargets) > 0 {
+			s, e := docker.CurrentStates(ctx, cfg.Docker.Socket, dockerTargets)
+			if e != nil {
+				log.Printf("read current docker container states: %v", e)
+			}
+			for k, v := range s {
+				states[k] = v
+			}
+		}
+		return states
+	}
+	for _, svc := range cfg.Services {
+		if svc.SIP != "" || svc.DNS != "" || svc.AGW != "" {
+			startupStates = readStartupStates(context.Background())
 			break
 		}
 	}
@@ -256,49 +282,48 @@ func main() {
 		startupObservedFrom = time.UnixMilli(newest)
 	}
 	// The monitor is not running yet, so the slot baseline for a first start
-	// with an empty WAL can only come from systemd itself.
+	// with an empty WAL can only come from systemd/Docker themselves.
 	if startupStates == nil {
-		startupStates, err = systemd.CurrentStates(ctx, units)
-		if err != nil {
-			log.Printf("read current unit states for the recovery baseline: %v", err)
-		}
+		startupStates = readStartupStates(ctx)
 	}
 
 	var startupFill []model.StateSample
 	var startupRecovered []model.Event
 	var startupSlotStart time.Time
-	if windowStart, windowEnd, ok := recovery.RecoveryWindow(startupTo, cfg.RemoteWrite.RecoveryWindow); ok {
-		startupSlotStart = windowStart
-		reg.RecordRecovery(startupObservedFrom, windowStart, windowEnd)
-		log.Printf("starting journal recovery slot from=%s to=%s", windowStart.Format(time.RFC3339Nano), windowEnd.Format(time.RFC3339Nano))
-		if events, e := recovery.Recover(ctx, units, windowStart, windowEnd); e != nil {
-			log.Printf("startup journal recovery failed: %v", e)
-		} else {
-			imported := 0
-			for _, recovered := range events {
-				for _, event := range eng.ApplyRecovery(recovered) {
-					if err := persist(event); err != nil {
-						_ = httpListener.Close()
-						log.Fatalf("persist startup recovery event: %v", err)
-					}
-					reg.Event(event)
-					startupRecovered = append(startupRecovered, event)
-					imported++
-					if state, ok := eng.State(event.Service); ok {
-						if err := saveState(state); err != nil {
-							_ = httpListener.Close()
-							log.Fatalf("persist startup recovery state: %v", err)
-						}
-					}
-					log.Printf("startup recovered transition seq=%d service=%s state=%s timestamp_ms=%d source=%s", event.Sequence, event.Service, event.State, event.EventTimeUnixMS, event.Source)
-				}
-			}
-			if fill, e := recovery.BuildStateFill(ctx, units, windowStart, windowEnd, events, cfg.RemoteWrite.RecoveryFillInterval, startupStates); e != nil {
-				log.Printf("startup recovery fill failed: %v", e)
+	if len(systemdUnits) > 0 {
+		if windowStart, windowEnd, ok := recovery.RecoveryWindow(startupTo, cfg.RemoteWrite.RecoveryWindow); ok {
+			startupSlotStart = windowStart
+			reg.RecordRecovery(startupObservedFrom, windowStart, windowEnd)
+			log.Printf("starting journal recovery slot from=%s to=%s", windowStart.Format(time.RFC3339Nano), windowEnd.Format(time.RFC3339Nano))
+			if events, e := recovery.Recover(ctx, systemdUnits, windowStart, windowEnd); e != nil {
+				log.Printf("startup journal recovery failed: %v", e)
 			} else {
-				startupFill = fill
+				imported := 0
+				for _, recovered := range events {
+					for _, event := range eng.ApplyRecovery(recovered) {
+						if err := persist(event); err != nil {
+							_ = httpListener.Close()
+							log.Fatalf("persist startup recovery event: %v", err)
+						}
+						reg.Event(event)
+						startupRecovered = append(startupRecovered, event)
+						imported++
+						if state, ok := eng.State(event.Service); ok {
+							if err := saveState(state); err != nil {
+								_ = httpListener.Close()
+								log.Fatalf("persist startup recovery state: %v", err)
+							}
+						}
+						log.Printf("startup recovered transition seq=%d service=%s state=%s timestamp_ms=%d source=%s", event.Sequence, event.Service, event.State, event.EventTimeUnixMS, event.Source)
+					}
+				}
+				if fill, e := recovery.BuildStateFill(ctx, systemdUnits, windowStart, windowEnd, events, cfg.RemoteWrite.RecoveryFillInterval, startupStates); e != nil {
+					log.Printf("startup recovery fill failed: %v", e)
+				} else {
+					startupFill = fill
+				}
+				log.Printf("startup journal recovery completed: candidates=%d imported=%d fill_samples=%d", len(events), imported, len(startupFill))
 			}
-			log.Printf("startup journal recovery completed: candidates=%d imported=%d fill_samples=%d", len(events), imported, len(startupFill))
 		}
 	}
 
@@ -426,7 +451,10 @@ func main() {
 		publishReady(service, at, model.SourceAGW)
 	})
 
+	var snapshotMu sync.Mutex
 	onSnapshot := func(s model.UnitSnapshot) error {
+		snapshotMu.Lock()
+		defer snapshotMu.Unlock()
 		for _, event := range eng.Apply(s) {
 			if err := persist(event); err != nil {
 				return err
@@ -455,13 +483,16 @@ func main() {
 	}
 
 	onRecovery := func(from, to time.Time) error {
+		if len(systemdUnits) == 0 {
+			return nil
+		}
 		windowStart, windowEnd, ok := recovery.RecoveryWindow(to, cfg.RemoteWrite.RecoveryWindow)
 		if !ok {
 			return nil
 		}
 		reg.RecordRecovery(from, windowStart, windowEnd)
 		count := 0
-		events, err := recovery.Recover(ctx, units, windowStart, windowEnd)
+		events, err := recovery.Recover(ctx, systemdUnits, windowStart, windowEnd)
 		if err != nil {
 			return err
 		}
@@ -484,7 +515,7 @@ func main() {
 		}
 
 		if len(targets) > 0 {
-			fill, err := recovery.BuildStateFill(ctx, units, windowStart, windowEnd, events, cfg.RemoteWrite.RecoveryFillInterval, engineStates())
+			fill, err := recovery.BuildStateFill(ctx, systemdUnits, windowStart, windowEnd, events, cfg.RemoteWrite.RecoveryFillInterval, engineStates())
 			if err != nil {
 				return err
 			}
@@ -525,20 +556,34 @@ func main() {
 			log.Printf("HTTP server: %v", err)
 		}
 	}()
-	go func() {
-		err := systemd.RunResilient(ctx, units, cfg.Systemd.ReconnectInterval, cfg.Systemd.ReconciliationInterval, onSnapshot, func(connected bool, at time.Time) {
-			reg.SetDBusConnected(connected, at)
-			if connected {
-				log.Printf("systemd D-Bus connected")
-			} else {
-				log.Printf("systemd D-Bus disconnected")
+	if len(systemdUnits) > 0 {
+		go func() {
+			err := systemd.RunResilient(ctx, systemdUnits, cfg.Systemd.ReconnectInterval, cfg.Systemd.ReconciliationInterval, onSnapshot, func(connected bool, at time.Time) {
+				reg.SetDBusConnected(connected, at)
+				if connected {
+					log.Printf("systemd D-Bus connected")
+				} else {
+					log.Printf("systemd D-Bus disconnected")
+				}
+			}, func(err error) { log.Printf("systemd D-Bus error: %v", err) }, onRecovery)
+			if err != nil && err != context.Canceled {
+				log.Printf("systemd monitor stopped: %v", err)
+				stop()
 			}
-		}, func(err error) { log.Printf("systemd D-Bus error: %v", err) }, onRecovery)
-		if err != nil && err != context.Canceled {
-			log.Printf("systemd monitor stopped: %v", err)
-			stop()
-		}
-	}()
+		}()
+	}
+	if len(dockerTargets) > 0 {
+		go func() {
+			log.Printf("docker monitor started socket=%s containers=%d", cfg.Docker.Socket, len(dockerTargets))
+			err := docker.RunResilient(ctx, cfg.Docker.Socket, currentBootID, dockerTargets, cfg.Docker.ReconnectInterval, cfg.Docker.ReconciliationInterval, onSnapshot, func(err error) {
+				log.Printf("docker monitor error: %v", err)
+			})
+			if err != nil && err != context.Canceled {
+				log.Printf("docker monitor stopped: %v", err)
+				stop()
+			}
+		}()
+	}
 	<-ctx.Done()
 	_ = server.Shutdown(context.Background())
 }

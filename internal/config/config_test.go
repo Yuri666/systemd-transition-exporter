@@ -163,3 +163,25 @@ func TestWithListenPortRejectsOutOfRange(t *testing.T) {
 		t.Fatal("port 65536 unexpectedly accepted")
 	}
 }
+
+func TestDockerServicesConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	data := []byte("docker:\n  socket: /run/docker.sock\nservices:\n  - pcscf.service\n  - name: sems.service\n    docker: easmrf-run\n    sip: sip:10.12.12.10:5060\n    interval: 200ms\n")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Docker.Socket != "/run/docker.sock" {
+		t.Fatalf("docker socket = %q, want /run/docker.sock", cfg.Docker.Socket)
+	}
+	if got := cfg.SystemdUnits(); len(got) != 1 || got[0] != "pcscf.service" {
+		t.Fatalf("systemd units = %v", got)
+	}
+	dockerSvcs := cfg.DockerServices()
+	if len(dockerSvcs) != 1 || dockerSvcs[0].Name != "sems.service" || dockerSvcs[0].Docker != "easmrf-run" || dockerSvcs[0].Interval != 200*time.Millisecond {
+		t.Fatalf("docker services = %+v", dockerSvcs)
+	}
+}

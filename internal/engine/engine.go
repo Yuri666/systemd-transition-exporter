@@ -117,7 +117,11 @@ func (e *Engine) Apply(s model.UnitSnapshot) []model.Event {
 			}
 		}
 		e.seq++
-		events = append(events, model.Event{Sequence: e.seq, Service: s.Service, State: c.state, EventTimeUnixMS: int64(c.unixUS / 1000), EventTimeMonotonicUS: c.monoUS, BootID: s.BootID, Source: model.SourceSystemd, SystemdActiveState: s.ActiveState, SystemdSubState: s.SubState})
+		source := s.Source
+		if source == 0 {
+			source = model.SourceSystemd
+		}
+		events = append(events, model.Event{Sequence: e.seq, Service: s.Service, State: c.state, EventTimeUnixMS: int64(c.unixUS / 1000), EventTimeMonotonicUS: c.monoUS, BootID: s.BootID, Source: source, SystemdActiveState: s.ActiveState, SystemdSubState: s.SubState})
 		current = c.state
 	}
 	updated := model.ServiceState{Service: s.Service, Availability: observed, ActiveState: s.ActiveState, SubState: s.SubState, BootID: s.BootID, LastActiveEnterTimestampUS: s.ActiveEnterTimestampUS, LastActiveExitTimestampUS: s.ActiveExitTimestampUS, LastActiveEnterMonotonicUS: s.ActiveEnterTimestampMonotonicUS, LastActiveExitMonotonicUS: s.ActiveExitTimestampMonotonicUS, LastEventTimeUnixMS: old.LastEventTimeUnixMS, LastEventMonoUS: old.LastEventMonoUS, LastSequence: old.LastSequence, AwaitingSIP: pending}

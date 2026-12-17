@@ -16,15 +16,18 @@ type Config struct {
 	Server      ServerConfig      `yaml:"server"`
 	Services    []Service         `yaml:"services"`
 	Systemd     SystemdConfig     `yaml:"systemd"`
+	Docker      DockerConfig      `yaml:"docker"`
 	WAL         WALConfig         `yaml:"wal"`
 	RemoteWrite RemoteWriteConfig `yaml:"remote_write"`
 }
 
-// Service is one monitored systemd unit. A SIP, DNS or AGW target delays the
-// UP transition until that local interface answers; a unit without one is
-// tracked from systemd alone. A service has at most one probe target.
+// Service is one monitored systemd unit or local Docker container. A SIP, DNS
+// or AGW target delays the UP transition until that local interface answers;
+// a service without one is tracked from systemd or Docker alone. A service has
+// at most one probe target.
 type Service struct {
 	Name     string
+	Docker   string
 	SIP      string
 	DNS      string
 	AGW      string
@@ -42,6 +45,7 @@ func (s *Service) UnmarshalYAML(value *yaml.Node) error {
 	}
 	var raw struct {
 		Name     string     `yaml:"name"`
+		Docker   string     `yaml:"docker"`
 		SIP      string     `yaml:"sip"`
 		DNS      string     `yaml:"dns"`
 		AGW      string     `yaml:"agw"`
@@ -52,6 +56,7 @@ func (s *Service) UnmarshalYAML(value *yaml.Node) error {
 	}
 	*s = Service{
 		Name:     strings.TrimSpace(raw.Name),
+		Docker:   strings.TrimSpace(raw.Docker),
 		SIP:      strings.TrimSpace(raw.SIP),
 		DNS:      strings.TrimSpace(raw.DNS),
 		AGW:      strings.TrimSpace(raw.AGW),
@@ -94,6 +99,11 @@ type SystemdConfig struct {
 	ReconnectInterval       time.Duration `yaml:"reconnect_interval"`
 	ReconciliationInterval  time.Duration `yaml:"reconciliation_interval"`
 	StartupRecoveryInterval time.Duration `yaml:"startup_recovery_interval"`
+}
+type DockerConfig struct {
+	Socket                 string        `yaml:"socket"`
+	ReconnectInterval      time.Duration `yaml:"reconnect_interval"`
+	ReconciliationInterval time.Duration `yaml:"reconciliation_interval"`
 }
 type WALConfig struct {
 	Enabled   bool   `yaml:"enabled"`
@@ -144,10 +154,22 @@ func Load(path string) (Config, error) {
 	if c.Systemd.StartupRecoveryInterval <= 0 {
 		c.Systemd.StartupRecoveryInterval = 24 * time.Hour
 	}
+	if strings.TrimSpace(c.Docker.Socket) == "" {
+		c.Docker.Socket = "/var/run/docker.sock"
+	} else {
+		c.Docker.Socket = strings.TrimSpace(c.Docker.Socket)
+	}
+	if c.Docker.ReconnectInterval <= 0 {
+		c.Docker.ReconnectInterval = time.Second
+	}
+	if c.Docker.ReconciliationInterval <= 0 {
+		c.Docker.ReconciliationInterval = 30 * time.Second
+	}
 	if len(c.Services) == 0 {
 		return Config{}, fmt.Errorf("services must contain at least one systemd unit")
 	}
 	seen := make(map[string]struct{}, len(c.Services))
+	seenContainers := make(map[string]struct{})
 	for i := range c.Services {
 		svc := &c.Services[i]
 		if svc.Name == "" || strings.ContainsAny(svc.Name, " \t") {
@@ -157,6 +179,15 @@ func Load(path string) (Config, error) {
 			return Config{}, fmt.Errorf("services contains duplicate unit %q", svc.Name)
 		}
 		seen[svc.Name] = struct{}{}
+		if svc.Docker != "" {
+			if strings.ContainsAny(svc.Docker, " \t/") {
+				return Config{}, fmt.Errorf("services[%d] has invalid docker container name %q", i, svc.Docker)
+			}
+			if _, ok := seenContainers[svc.Docker]; ok {
+				return Config{}, fmt.Errorf("services contains duplicate docker container %q", svc.Docker)
+			}
+			seenContainers[svc.Docker] = struct{}{}
+		}
 		var targets []string
 		if svc.SIP != "" {
 			targets = append(targets, "sip")
@@ -289,13 +320,35 @@ func Load(path string) (Config, error) {
 	return c, nil
 }
 
-// Units returns the systemd unit names in configuration order.
+// Units returns all monitored service names in configuration order.
 func (c Config) Units() []string {
 	names := make([]string, len(c.Services))
 	for i, svc := range c.Services {
 		names[i] = svc.Name
 	}
 	return names
+}
+
+// SystemdUnits returns only the services monitored via systemd D-Bus.
+func (c Config) SystemdUnits() []string {
+	var names []string
+	for _, svc := range c.Services {
+		if svc.Docker == "" {
+			names = append(names, svc.Name)
+		}
+	}
+	return names
+}
+
+// DockerServices returns only the services monitored via Docker Engine API.
+func (c Config) DockerServices() []Service {
+	var out []Service
+	for _, svc := range c.Services {
+		if svc.Docker != "" {
+			out = append(out, svc)
+		}
+	}
+	return out
 }
 
 // parseProbeTarget accepts sip:host:port or dns:host:port. UDP is the only

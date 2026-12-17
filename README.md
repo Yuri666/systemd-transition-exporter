@@ -178,11 +178,20 @@ services:
   - name: named.service
     dns: dns:10.10.12.12:53
     interval: 200ms
+  - name: sems.service
+    docker: easmrf-run
+    sip: sip:10.12.12.10:5060
+    interval: 200ms
 
 systemd:
   reconnect_interval: 1s
   reconciliation_interval: 30s
   startup_recovery_interval: 24h
+
+docker:
+  socket: /var/run/docker.sock
+  reconnect_interval: 1s
+  reconciliation_interval: 30s
 
 wal:
   enabled: true
@@ -212,7 +221,7 @@ remote_write:
 The TCP port is set from the command line with `--web.listen-port`; that flag
 replaces the port in `server.listen` and leaves the host unchanged. Without the
 flag the address from the file is used, defaulting to `127.0.0.1:9877`.
-`server.debug` enables the destructive D-Bus disconnect test endpoint and defaults to false. `services` contains the systemd units to monitor. An entry is either a unit name or a mapping with `name`, one of `sip` (`sip:host:port`), `dns` (`dns:host:port`) or `agw` (`agw:host:port`), and `interval` (`700ms`, or a bare number of milliseconds). The host is expected to be an address of this machine. A missing address does not stop the exporter: it is logged when the unit is already active, and it is not logged while the unit is inactive. The interval is both the period and the timeout of one UDP request; the next request waits out the interval and does not overlap the previous one. A SIP unit whose name contains `pcscf` sends Max-Forwards 0 and accepts 200 or 483. Every other SIP unit sends Max-Forwards 70 and accepts only 200. DNS accepts any response to `CH TXT version.bind`. AGW accepts only a pong that echoes the ping token. `reconnect_interval` controls the delay between reconnect attempts after a real D-Bus disconnect, while `reconciliation_interval` controls periodic snapshots used to catch missed signals.
+`server.debug` enables the destructive D-Bus disconnect test endpoint and defaults to false. `services` contains the systemd units and optional local Docker containers to monitor. An entry is either a unit name or a mapping with `name`, optional `docker` (container name monitored via `/var/run/docker.sock` instead of systemd D-Bus), one of `sip` (`sip:host:port`), `dns` (`dns:host:port`) or `agw` (`agw:host:port`), and `interval` (`700ms`, or a bare number of milliseconds). For Docker services, the exporter process needs read access to `docker.socket` (for example membership in the `docker` group). The host is expected to be an address of this machine. A missing address does not stop the exporter: it is logged when the unit is already active, and it is not logged while the unit is inactive. The interval is both the period and the timeout of one UDP request; the next request waits out the interval and does not overlap the previous one. A SIP unit whose name contains `pcscf` sends Max-Forwards 0 and accepts 200 or 483. Every other SIP unit sends Max-Forwards 70 and accepts only 200. DNS accepts any response to `CH TXT version.bind`. AGW accepts only a pong that echoes the ping token. `reconnect_interval` controls the delay between reconnect attempts after a real D-Bus disconnect, while `reconciliation_interval` controls periodic snapshots used to catch missed signals.
 
 `wal.enabled`, `wal.directory` and `wal.fsync` control the durable collector event log. The WAL file is `<wal.directory>/events.jsonl`.
 

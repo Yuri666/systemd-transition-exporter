@@ -49,6 +49,7 @@ const (
 	SourceSIP
 	SourceDNS
 	SourceAGW
+	SourceDocker
 )
 
 func (s EventSource) String() string {
@@ -65,6 +66,8 @@ func (s EventSource) String() string {
 		return "dns"
 	case SourceAGW:
 		return "agw"
+	case SourceDocker:
+		return "docker"
 	default:
 		return "unknown"
 	}
@@ -80,6 +83,7 @@ type UnitSnapshot struct {
 	ActiveExitTimestampMonotonicUS  uint64
 	BootID                          string
 	ObservedAt                      time.Time
+	Source                          EventSource
 }
 
 type Event struct {
